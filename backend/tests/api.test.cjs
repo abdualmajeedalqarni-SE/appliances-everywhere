@@ -1,0 +1,43 @@
+const { test, before, after, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+process.env.SUPABASE_URL = 'http://supabase.local.test';
+process.env.SUPABASE_PUBLISHABLE_KEY = 'test-public-key';
+const nativeFetch = global.fetch;
+const userId = '11111111-1111-4111-8111-111111111111';
+const addressId = '22222222-2222-4222-8222-222222222222';
+let state, server, origin;
+global.fetch = async (input, init) => {
+  const request = new Request(input, init); const url = new URL(request.url);
+  if (url.hostname !== 'supabase.local.test') return nativeFetch(input, init);
+  const body = request.method !== 'GET' ? await request.clone().json().catch(() => null) : null;
+  state.calls.push({ path: url.pathname, query: url.searchParams, method: request.method, body, auth: request.headers.get('authorization') });
+  const response = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+  if (url.pathname.endsWith('/auth/v1/user')) return state.invalidToken ? response({ message: 'Invalid token' }, 401) : response({ id: userId, email: 'test@example.test' });
+  if (url.pathname.endsWith('/profiles')) return response({ account_type: state.role });
+  if (url.pathname.endsWith('/addresses')) return response(state.ownedAddress ? [{ id: addressId }] : []);
+  if (url.pathname.endsWith('/place_order')) { state.rpcCalls++; return state.rpcError ? response({ message: 'Stock changed', code: 'P0001' }, 400) : response('44444444-4444-4444-8444-444444444444'); }
+  if (url.pathname.endsWith('/businesses')) return response([{ id: 'business-a' }]);
+  if (url.pathname.endsWith('/stores')) return response([{ id: 'store-a' }]);
+  if (url.pathname.endsWith('/store_orders') || url.pathname.endsWith('/orders')) return response([]);
+  if (url.pathname.endsWith('/categories')) return response([{ id: 1, name: 'Refrigerators' }]);
+  if (url.pathname.endsWith('/products')) return response([{ id: 'p', product_variants: [{ id: 'active', is_active: true, price: '20' }, { id: 'inactive', is_active: false, price: '1' }] }]);
+  throw new Error(`Unhandled Supabase test route ${url.pathname}`);
+};
+const app = require('../server');
+before(async () => { server = app.listen(0, '127.0.0.1'); await new Promise((resolve) => server.once('listening', resolve)); origin = `http://127.0.0.1:${server.address().port}`; });
+after(async () => { global.fetch = nativeFetch; await new Promise((resolve) => server.close(resolve)); });
+beforeEach(() => { state = { role: 'customer', ownedAddress: true, calls: [], rpcCalls: 0 }; });
+const api = (path, method = 'GET', body, token = 'test-token') => nativeFetch(origin + path, { method, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+
+test('health endpoint responds without Supabase queries', async () => { const r = await api('/api/health'); assert.equal(r.status, 200); assert.equal((await r.json()).status, 'OK'); assert.equal(state.calls.length, 0); });
+test('missing bearer token cannot reach order RPC', async () => { const r = await api('/api/orders', 'POST', { addressId }, null); assert.equal(r.status, 401); assert.equal(state.rpcCalls, 0); });
+test('invalid session cannot reach order RPC', async () => { state.invalidToken = true; const r = await api('/api/orders', 'POST', { addressId }); assert.equal(r.status, 401); assert.equal(state.rpcCalls, 0); });
+test('invalid address identifier is rejected', async () => { const r = await api('/api/orders', 'POST', { addressId: 'bad-id' }); assert.equal(r.status, 400); assert.equal(state.rpcCalls, 0); });
+test('seller cannot place a customer order', async () => { state.role = 'seller'; const r = await api('/api/orders', 'POST', { addressId }); assert.equal(r.status, 403); assert.equal(state.rpcCalls, 0); });
+test('foreign address is rejected before RPC', async () => { state.ownedAddress = false; const r = await api('/api/orders', 'POST', { addressId }); assert.equal(r.status, 404); assert.equal(state.rpcCalls, 0); const call = state.calls.find((c) => c.path.endsWith('/addresses')); assert.equal(call.query.get('user_id'), `eq.${userId}`); assert.equal(call.query.get('id'), `eq.${addressId}`); });
+test('owned address preserves existing place_order contract and JWT', async () => { const r = await api('/api/orders', 'POST', { addressId }); assert.equal(r.status, 201); const value = await r.json(); assert.equal(value.paymentStatus, 'not_processed'); assert.ok(value.orderId); assert.equal(state.rpcCalls, 1); const call = state.calls.find((c) => c.path.endsWith('/place_order')); assert.deepEqual(call.body, { p_address_id: addressId }); assert.equal(call.auth, 'Bearer test-token'); });
+test('RPC rejection is reported without success', async () => { state.rpcError = true; const r = await api('/api/orders', 'POST', { addressId }); assert.equal(r.status, 400); assert.equal((await r.json()).orderId, undefined); });
+test('customer history explicitly scopes customer_id', async () => { const r = await api('/api/orders'); assert.equal(r.status, 200); const call = state.calls.find((c) => c.path.endsWith('/orders')); assert.equal(call.query.get('customer_id'), `eq.${userId}`); });
+test('customer cannot read seller order endpoint', async () => { const r = await api('/api/seller/orders'); assert.equal(r.status, 403); });
+test('seller order endpoint limits results through owned businesses and stores', async () => { state.role = 'seller'; const r = await api('/api/seller/orders'); assert.equal(r.status, 200); assert.equal(state.calls.find((c) => c.path.endsWith('/businesses')).query.get('owner_id'), `eq.${userId}`); assert.equal(state.calls.find((c) => c.path.endsWith('/stores')).query.get('business_id'), 'in.(business-a)'); assert.equal(state.calls.find((c) => c.path.endsWith('/store_orders')).query.get('store_id'), 'in.(store-a)'); });
+test('catalogue excludes inactive variants from price and purchase options', async () => { const r = await api('/api/products'); const [product] = await r.json(); assert.equal(product.starting_price, 20); assert.deepEqual(product.product_variants.map((v) => v.id), ['active']); });
